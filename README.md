@@ -1,10 +1,6 @@
-# Symbolic Control of a Mobile Robot
+# Symbolic Control: Robot and Thermostat
 
 Computation Theory project, UM6P College of Computing, Fall 2026.
-
-The robot must go to **R1 or R2** (only one), then to **R3**, without touching **R4** or leaving the map, whatever the wind does.
-
-![Animation](docs/animation.gif)
 
 ## Team
 
@@ -14,19 +10,17 @@ The robot must go to **R1 or R2** (only one), then to **R3**, without touching *
 - Oussama: simulation
 - Houssam: thermostat
 
-The thermostat part goes in the `thermostat/` folder.
+## Part 1: Robot
 
-## Run
+The robot must go to **R1 or R2** (only one), then to **R3**, without touching **R4** or leaving the map, whatever the wind does.
+
+![Animation](docs/animation.gif)
 
 ```
 make robot && ./robot
 python3 python/plot.py
 python3 python/animate.py
 ```
-
-Python needs `pip install matplotlib`.
-
-## Results
 
 - Synthesis: 33 rounds (paper: 35)
 - 72 % of start cells can win
@@ -35,3 +29,26 @@ Python needs `pip install matplotlib`.
 | Two starts | 50 runs with wind |
 |---|---|
 | ![Figure 6](docs/figure6.png) | ![Figure 7](docs/figure7.png) |
+
+## Part 2: Thermostat
+
+Keep the temperature in a safe range forever: compute the **winning domain** (safety fixed point) and the **maximal safety controller** (every admissible input of every winning state).
+
+```
+g++ -std=c++17 -O3 -pthread thermostat/thermostat.cpp -o thermo
+./thermo single             # one room
+./thermo building 3 11      # N rooms, N = 3 ... 11, all CPU cores
+./thermo building 3 9 1     # same on 1 core, for comparison
+python3 thermostat/plot.py
+```
+
+- One room: heater ON when cold, ON or OFF in the middle, OFF when hot; all three cells are winning.
+- N rooms: 100 % of the states are winning for every N, fixed point after one round.
+- Largest N: **11** (10^11 states) in 7.7 min, 12.2 GB peak memory (MacBook Pro M4 Pro, 24 GB, 12 threads). N = 12 would need about 125 GB.
+- Multi-threading: N = 9 takes 15.6 s on 1 thread and 3.9 s on 12 threads.
+
+| Total time | Peak memory |
+|---|---|
+| ![Time](docs/thermostat_time.png) | ![Memory](docs/thermostat_memory.png) |
+
+Python needs `pip install matplotlib`.

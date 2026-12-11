@@ -6,16 +6,24 @@
 //   winning domain     -> the safety fixed point,
 //   maximal controller -> for every winning state, every input that keeps all successors winning.
 //
+// The N-room building is solved twice:
+//   building      -> explicit: one bit per state, every state visited (up to N = 11 on 24 GB);
+//   ring          -> the same fixed point and the same maximal controller, computed on the
+//                    1000 neighbourhoods of a room, so no state is listed; then all N rooms are
+//                    simulated in closed loop.
+//
 // Build with -pthread so the N-room computation runs on all CPU cores:
 //   g++ -std=c++17 -O3 -pthread thermostat.cpp -o thermo
 
 #include <sys/resource.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -377,6 +385,135 @@ void building(int N, int threads, ofstream& csv) {
         << peakGB << endl;
 }
 
+// =====================================================================
+// N rooms without listing the states: local synthesis
+// =====================================================================
+//
+// Why this gives exactly the winning domain and the maximal controller of the N-room abstraction:
+//  1. Room i's next temperature only involves (left, own, right, own heater), and every temperature
+//     coefficient is positive, so ok[a][b][c][u] is exact: level u keeps EVERY point of the
+//     neighbourhood (a, b, c) inside [17, 22] if ok, and the corner that breaks it exists if not.
+//  2. A heater vector keeps a state inside the box B = [17, 22]^N exactly when every room's level is ok
+//     for its own neighbourhood. Rooms choose their levels independently, so
+//     x is in Pre(B)  <=>  every room of x has at least one ok level.
+//  3. If every one of the 1000 neighbourhoods has an ok level, then Pre(B) = B: Algorithm 1 stops
+//     after one round with S* = B, for every N >= 3.
+//  4. The maximal controller C(x) = {u : all successors in S*} is then exactly the product of the rooms'
+//     ok lists, A_1(x) x ... x A_N(x): the 3000-entry table ok is the controller, for every N.
+
+// Step 3: whether all 1000 neighbourhoods have at least one ok level.
+bool everyNeighbourhoodHasOkLevel() {
+    for (int a = 0; a < 10; a++) {
+        for (int b = 0; b < 10; b++) {
+            for (int c = 0; c < 10; c++) {
+                if (okCount[a][b][c] == 0) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// Cell of a temperature in [17, 22]: 10 cells of 0.5 degree, 22 itself belongs to the last cell.
+int cellOf(double t) {
+    return min(9, (int)floor((t - 17) / 0.5));
+}
+
+// Closed loop on the real model with N rooms for `steps` steps. Rooms start at random temperatures in
+// [17, 22]; at every step each room reads its neighbourhood's cells and applies a random level from its
+// ok list (any choice allowed by the maximal controller). The rooms are split between `threads` CPU
+// cores. Returns the lowest and highest temperature reached.
+pair<double, double> simulate(long long N, int steps, int threads) {
+    vector<double> T(N), next(N);
+    mt19937_64 seed(2026);
+    uniform_real_distribution<double> start(17, 22);
+    for (long long i = 0; i < N; i++) {
+        T[i] = start(seed);
+    }
+
+    vector<double> lowest(threads, 22), highest(threads, 17);
+    for (int t = 0; t < steps; t++) {
+        forEachSlice(N, threads, [&](int thread, long long first, long long last) {
+            mt19937_64 rng(1000003 * t + thread);
+            double low = 22, high = 17;
+            for (long long i = first; i < last; i++) {
+                long long left = (i == 0) ? N - 1 : i - 1;
+                long long right = (i == N - 1) ? 0 : i + 1;
+                int a = cellOf(T[left]), b = cellOf(T[i]), c = cellOf(T[right]);
+
+                // Pick the k-th ok level, k random.
+                int k = rng() % okCount[a][b][c];
+                int u = 0;
+                while (!ok[a][b][c][u] || k > 0) {
+                    if (ok[a][b][c][u]) {
+                        k--;
+                    }
+                    u++;
+                }
+
+                next[i] = nextTemp(T[left], T[i], T[right], HEAT[u]);
+                low = min(low, next[i]);
+                high = max(high, next[i]);
+            }
+            lowest[thread] = min(lowest[thread], low);
+            highest[thread] = max(highest[thread], high);
+        });
+        T.swap(next);
+    }
+    return {*min_element(lowest.begin(), lowest.end()), *max_element(highest.begin(), highest.end())};
+}
+
+// Local synthesis for N rooms, then a closed-loop simulation of all N rooms.
+void ring(long long N, int steps, int threads) {
+    // Abstraction: the 3000-entry local table.
+    auto start = chrono::steady_clock::now();
+    buildAbstraction();
+    double tAbs = secondsSince(start);
+
+    // Winning domain: one round of Algorithm 1 on B, checked on the 1000 neighbourhoods.
+    start = chrono::steady_clock::now();
+    bool wholeBox = everyNeighbourhoodHasOkLevel();
+    double tWin = secondsSince(start);
+    if (!wholeBox) {
+        cout << "Some neighbourhood has no ok level: the winning domain is not the whole box, "
+             << "use ./thermo building.\n";
+        return;
+    }
+
+    // Maximal controller: the table itself. Summary of what it allows.
+    start = chrono::steady_clock::now();
+    int allowed[3] = {0, 0, 0}, allThree = 0;
+    for (int a = 0; a < 10; a++) {
+        for (int b = 0; b < 10; b++) {
+            for (int c = 0; c < 10; c++) {
+                for (int u = 0; u < 3; u++) {
+                    allowed[u] += ok[a][b][c][u];
+                }
+                allThree += (okCount[a][b][c] == 3);
+            }
+        }
+    }
+    double tCtrl = secondsSince(start);
+
+    double margin = 1 - 2 * ALPHA - BETA - GAMMA * HEAT[2];
+    cout << "N = " << N << " rooms, 10^" << N << " states\n"
+         << "  monotone: smallest coefficient of a room's own temperature = " << margin << " > 0\n"
+         << "  winning domain: all 1000 neighbourhoods have an ok level, so every state is winning\n"
+         << "  maximal controller: level 0 allowed in " << allowed[0] << ", 0.3 in " << allowed[1]
+         << ", 0.6 in " << allowed[2] << ", all three in " << allThree << " of 1000 neighbourhoods\n"
+         << "  time: abstraction " << tAbs << " s + winning domain " << tWin << " s + controller " << tCtrl
+         << " s = " << tAbs + tWin + tCtrl << " s\n";
+
+    start = chrono::steady_clock::now();
+    auto [lowest, highest] = simulate(N, steps, threads);
+    double tSim = secondsSince(start);
+    cout << "  closed loop: " << N << " rooms x " << steps << " steps with random allowed levels in " << tSim
+         << " s, temperatures stayed in [" << lowest << ", " << highest << "]"
+         << ((lowest >= 17 && highest <= 22) ? "  -> safe\n" : "  -> UNSAFE\n") << "  peak memory "
+         << peakMemoryGB() << " GB\n";
+}
+
 int main(int argc, char** argv) {
     string mode = (argc > 1) ? argv[1] : "";
 
@@ -397,8 +534,19 @@ int main(int argc, char** argv) {
             building(N, threads, csv);
         }
         cout << "Saved " << filename << "\n";
+    } else if (mode == "ring") {
+        long long N = (argc > 2) ? stoll(argv[2]) : 1000000;
+        int steps = (argc > 3) ? stoi(argv[3]) : 100;
+        int threads = (argc > 4) ? stoi(argv[4]) : (int)thread::hardware_concurrency();
+        if (N < 3) {
+            cout << "N must be at least 3 (a ring)\n";
+        } else {
+            ring(N, steps, max(1, threads));
+        }
     } else {
-        cout << "Usage: ./thermo single   or   ./thermo building <from N> <to N> [threads]\n";
+        cout << "Usage: ./thermo single\n"
+             << "       ./thermo building <from N> <to N> [threads]\n"
+             << "       ./thermo ring <N> [steps] [threads]\n";
     }
     return 0;
 }

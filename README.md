@@ -47,6 +47,12 @@ python3 thermostat/plot.py
 - Largest N: **11** (10^11 states) in 7.7 min, 12.2 GB peak memory (MacBook Pro M4 Pro, 24 GB, 12 threads). N = 12 would need about 125 GB.
 - Multi-threading: N = 9 takes 15.6 s on 1 thread and 3.9 s on 12 threads.
 
+- **Any N, without listing the states** (`ring` mode): a room only depends on its two neighbours, so the fixed point and the maximal controller are computed on the 1000 neighbourhoods of one room (3000 table entries, about 16 µs, the same for every N). Same winning domain and same controller as the explicit method for N = 3 ... 11. Closed loop: 10^8 rooms, 100 steps, 13.6 s, 1.6 GB, every room stays in [17, 22].
+
+```
+./thermo ring 100000000 100   # N rooms, 100 simulation steps
+```
+
 | Total time | Peak memory |
 |---|---|
 | ![Time](docs/thermostat_time.png) | ![Memory](docs/thermostat_memory.png) |
